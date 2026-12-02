@@ -154,6 +154,10 @@ def setup():
             rack_count INTEGER NOT NULL, model_count INTEGER NOT NULL, unit_count INTEGER NOT NULL,
             excel_sha256 TEXT NOT NULL DEFAULT '', backup_sha256 TEXT NOT NULL DEFAULT ''
         )''')
+        db.execute("CREATE TABLE IF NOT EXISTS model_aliases (old_model TEXT PRIMARY KEY COLLATE NOCASE, new_model TEXT NOT NULL)")
+        db.execute("CREATE TABLE IF NOT EXISTS model_rename_log (id INTEGER PRIMARY KEY AUTOINCREMENT, old_model TEXT NOT NULL, new_model TEXT NOT NULL, username TEXT NOT NULL, at TEXT NOT NULL)")
+        if 'variety' not in {r[1] for r in db.execute('PRAGMA table_info(movements)')}:
+            db.execute("ALTER TABLE movements ADD COLUMN variety TEXT NOT NULL DEFAULT ''")
         db.execute('CREATE INDEX IF NOT EXISTS ix_download_events_at ON download_events(at_utc DESC)')
         db.commit()
     backup_db('latest')
@@ -267,7 +271,49 @@ def make_state(query=None):
     for r in racks:
         r['available']=max(0,r['capacity']-r['used'])
         r['status']='Empty' if r['used']==0 else ('Full' if r['used']>=r['capacity'] else 'Occupied')
-    return {'racks':racks,'movements':[dict(m) for m in moves],'summary':{'racks':len(racks),'empty':sum(r['used']==0 for r in racks),'occupied':sum(r['used']>0 for r in racks),'units':sum(r['used'] for r in racks)}}
+    return {'racks':racks,'varieties':sorted({v for v in varieties.values() if v}),'movements':[dict(m) for m in moves],'summary':{'racks':len(racks),'empty':sum(r['used']==0 for r in racks),'occupied':sum(r['used']>0 for r in racks),'units':sum(r['used'] for r in racks)}}
+
+def canonical_model(db, model):
+    seen=set()
+    while model.casefold() not in seen:
+        seen.add(model.casefold())
+        row=db.execute('SELECT new_model FROM model_aliases WHERE old_model=?',(model,)).fetchone()
+        if not row:return model
+        model=row[0]
+    raise ValueError('Model alias cycle; contact admin')
+
+def rename_model(data, username):
+    old=cleanstr(data.get('old_model'));new=cleanstr(data.get('new_model'))
+    if not old or not new or len(old)>200 or len(new)>200 or old.casefold()==new.casefold():
+        raise ValueError('Enter two different valid model names')
+    with LOCK,connect() as db:
+        db.execute('BEGIN IMMEDIATE')
+        if canonical_model(db,old).casefold()!=old.casefold() or canonical_model(db,new).casefold()!=new.casefold():
+            raise ValueError('Use current model names, not previously corrected aliases')
+        rows=db.execute('SELECT s.rack,s.model,s.qty,COALESCE(v.variety,\'\') variety FROM stock s LEFT JOIN varieties v ON v.rack=s.rack AND v.model=s.model COLLATE NOCASE WHERE s.model=? COLLATE NOCASE',(old,)).fetchall()
+        count=sum(db.execute(f'SELECT COUNT(*) FROM {t} WHERE model=? COLLATE NOCASE',(old,)).fetchone()[0] for t in ('stock','movements','shop_order_items','varieties'))
+        if not count:raise ValueError('Model not found. Enter the exact stored name.')
+        backup_db('pre-upgrade')
+        for r in rows:
+            target=db.execute('SELECT s.model,s.qty,COALESCE(v.variety,\'\') variety FROM stock s LEFT JOIN varieties v ON v.rack=s.rack AND v.model=s.model COLLATE NOCASE WHERE s.rack=? AND s.model=? COLLATE NOCASE',(r['rack'],new)).fetchone()
+            if target and r['variety'].casefold()!=target['variety'].casefold():
+                raise ValueError(f"Rack {r['rack']}: varieties differ; rename stopped to avoid mixing stock")
+            db.execute('DELETE FROM stock WHERE rack=? AND model=?',(r['rack'],r['model']))
+            db.execute('DELETE FROM varieties WHERE rack=? AND model=? COLLATE NOCASE',(r['rack'],r['model']))
+            name=target['model'] if target else new
+            db.execute('INSERT INTO stock(rack,model,qty) VALUES(?,?,?) ON CONFLICT(rack,model) DO UPDATE SET qty=stock.qty+excluded.qty',(r['rack'],name,r['qty']))
+            db.execute('INSERT INTO varieties(rack,model,variety) VALUES(?,?,?) ON CONFLICT(rack,model) DO UPDATE SET variety=excluded.variety',(r['rack'],name,r['variety']))
+        # Orphan variety rows are preserved unless their destination already exists.
+        for r in db.execute('SELECT rack,model,variety FROM varieties WHERE model=? COLLATE NOCASE',(old,)).fetchall():
+            target=db.execute('SELECT variety FROM varieties WHERE rack=? AND model=? COLLATE NOCASE',(r['rack'],new)).fetchone()
+            if target and target[0].casefold()!=r['variety'].casefold():raise ValueError('Conflicting variety metadata; rename stopped')
+            db.execute('DELETE FROM varieties WHERE rack=? AND model=?',(r['rack'],r['model']))
+            if not target:db.execute('INSERT INTO varieties VALUES(?,?,?)',(r['rack'],new,r['variety']))
+        for t in ('movements','shop_order_items'):db.execute(f'UPDATE {t} SET model=? WHERE model=? COLLATE NOCASE',(new,old))
+        db.execute('INSERT INTO model_aliases VALUES(?,?)',(old,new))
+        db.execute('INSERT INTO model_rename_log(old_model,new_model,username,at) VALUES(?,?,?,?)',(old,new,username,stamp()))
+        db.commit();backup_after_change()
+        return {'ok':True,'records':count,'old_model':old,'new_model':new}
 
 def mutate(data, direction):
     rack=cleanstr(data.get('rack')).upper(); model=cleanstr(data.get('model')); employee=cleanstr(data.get('employee')) or 'Employee'
@@ -275,9 +321,23 @@ def mutate(data, direction):
     if not rack or not model:raise ValueError('Select rack and model')
     with LOCK,connect() as db:
         db.execute('BEGIN IMMEDIATE')
+        model=canonical_model(db,model)
         cap=db.execute('SELECT capacity FROM racks WHERE rack=?',(rack,)).fetchone()
         if cap is None: raise ValueError('Unknown rack. Import the rack in Excel first.')
-        row=db.execute('SELECT qty FROM stock WHERE rack=? AND model=?',(rack,model)).fetchone()
+        row=db.execute('SELECT model,qty FROM stock WHERE rack=? AND model=?',(rack,model)).fetchone()
+        if row:model=row['model']
+        stored=db.execute('SELECT variety FROM varieties WHERE rack=? AND model=? COLLATE NOCASE',(rack,model)).fetchone()
+        variety=stored[0] if stored else ''
+        if direction==1:
+            requested=cleanstr(data.get('variety'))
+            if not requested:raise ValueError('Select a variety')
+            known=[r[0] for r in db.execute("SELECT DISTINCT variety FROM varieties WHERE variety<>''")]
+            if not known:known=['D-10','D-15','CBK-1','CBK-2','C-1','D-5','KHC-1']
+            requested=next((v for v in known if v.casefold()==requested.casefold()),None)
+            if not requested:raise ValueError('Select an existing variety')
+            if variety and variety.casefold()!=requested.casefold():raise ValueError('This rack already has this model under another variety. Use a different rack or distinct model label.')
+            variety=variety or requested
+            db.execute('INSERT INTO varieties(rack,model,variety) VALUES(?,?,?) ON CONFLICT(rack,model) DO UPDATE SET variety=excluded.variety',(rack,model,variety))
         if not row and direction==-1: raise ValueError('This model is not assigned to this rack.')
         before=row['qty'] if row else 0
         used=db.execute('SELECT COALESCE(SUM(qty),0) FROM stock WHERE rack=?',(rack,)).fetchone()[0]
@@ -285,7 +345,7 @@ def mutate(data, direction):
         if after<0:raise ValueError(f'Only {before} pieces available for {model} in rack {rack}')
         if direction==1 and used+qty>cap['capacity']:raise ValueError(f'Rack {rack} has room for only {max(0,cap["capacity"]-used)} pieces')
         db.execute('INSERT INTO stock(rack,model,qty) VALUES(?,?,?) ON CONFLICT(rack,model) DO UPDATE SET qty=excluded.qty',(rack,model,after))
-        db.execute('INSERT INTO movements (at,employee,action,rack,model,qty,before_qty,after_qty,note) VALUES (?,?,?,?,?,?,?,?,?)',(stamp(),employee,'IN' if direction==1 else 'OUT',rack,model,qty,before,after,note))
+        db.execute('INSERT INTO movements (at,employee,action,rack,model,qty,before_qty,after_qty,note,variety) VALUES (?,?,?,?,?,?,?,?,?,?)',(stamp(),employee,'IN' if direction==1 else 'OUT',rack,model,qty,before,after,note,variety))
         db.commit()
         backup_after_change()
         return {'ok':True,'rack':rack,'model':model,'before':before,'after':after}
@@ -531,6 +591,8 @@ def add_only_stock_excel(raw, username):
         db.execute('BEGIN IMMEDIATE')
         if db.execute('SELECT 1 FROM stock_add_uploads WHERE file_sha256=?',(file_hash,)).fetchone():
             raise ValueError('This exact stock-addition file was already uploaded; no stock was changed')
+        for model in display.values():
+            if canonical_model(db,model)!=model:raise ValueError(f'Model {model} was renamed to {canonical_model(db,model)}; correct the Excel and retry')
         existing_caps={r['rack']:r['capacity'] for r in db.execute('SELECT rack,capacity FROM racks')}
         existing_stocks={(r['rack'],r['model'].casefold()):(r['model'],r['qty']) for r in db.execute('SELECT rack,model,qty FROM stock')}
         old_variety={(r['rack'],r['model'].casefold()):r['variety'] for r in db.execute('SELECT rack,model,variety FROM varieties')}
@@ -562,7 +624,7 @@ def add_only_stock_excel(raw, username):
                 db.execute('INSERT INTO stock(rack,model,qty) VALUES(?,?,?)',(rack,model,amount))
             variety=old_variety.get(key) or requested_variety.get(key,'')
             db.execute('INSERT INTO varieties(rack,model,variety) VALUES(?,?,?) ON CONFLICT(rack,model) DO UPDATE SET variety=excluded.variety',(rack,model,variety))
-            db.execute('INSERT INTO movements(at,employee,action,rack,model,qty,before_qty,after_qty,note) VALUES(?,?,?,?,?,?,?,?,?)',(stamp(),username,'IN',rack,model,amount,before,before+amount,'Add Rack & Stock Excel'))
+            db.execute('INSERT INTO movements(at,employee,action,rack,model,qty,before_qty,after_qty,note,variety) VALUES(?,?,?,?,?,?,?,?,?,?)',(stamp(),username,'IN',rack,model,amount,before,before+amount,'Add Rack & Stock Excel',variety))
         db.execute('INSERT INTO stock_add_uploads(file_sha256,uploaded_at,uploaded_by) VALUES(?,?,?)',(file_hash,stamp(),username))
         db.commit()
     backup_after_change()
@@ -624,6 +686,8 @@ def import_excel(raw):
         db.execute('BEGIN IMMEDIATE')
         if db.execute('SELECT 1 FROM stock_imports WHERE export_id=?',(export_id,)).fetchone():
             raise ValueError('This Excel has already been uploaded. Download a fresh Current Stock Excel to make another update.')
+        for rec in records.values():
+            if canonical_model(db,rec['model'])!=rec['model']:raise ValueError('A model was renamed; download a fresh Current Stock Excel and reapply edits.')
         current={(r['rack'],r['model'].lower()):(r['model'],r['qty']) for r in db.execute('SELECT rack,model,qty FROM stock')}
         existing_varieties={(r['rack'],r['model'].lower()):r['variety'] for r in db.execute('SELECT rack,model,variety FROM varieties')}
         live_racks={r['rack'] for r in db.execute('SELECT rack FROM racks')}
@@ -694,7 +758,7 @@ def create_shop_order(data,username):
         db.execute('BEGIN IMMEDIATE')
         for line in lines:
             if not isinstance(line,dict):raise ValueError('Invalid order line')
-            variety=cleanstr(line.get('variety'));model=cleanstr(line.get('model'))
+            variety=cleanstr(line.get('variety'));model=canonical_model(db,cleanstr(line.get('model')))
             qty=positive(line.get('qty'))
             if qty>100000:raise ValueError('Order quantity too large')
             if not variety or not model:raise ValueError('Select variety and model')
@@ -745,7 +809,7 @@ def pick_shop_item(data,username):
         db.execute('UPDATE stock SET qty=? WHERE rack=? AND model=?',(after,item['rack'],item['model']))
         db.execute('UPDATE shop_order_items SET picked=picked+? WHERE id=?',(qty,item_id))
         order=db.execute('SELECT shop FROM shop_orders WHERE id=?',(item['order_id'],)).fetchone()
-        db.execute('INSERT INTO movements(at,employee,action,rack,model,qty,before_qty,after_qty,note) VALUES(?,?,?,?,?,?,?,?,?)',(stamp(),username,'OUT',item['rack'],item['model'],qty,before,after,f'Shop Order #{item["order_id"]} — {order["shop"]}'))
+        db.execute('INSERT INTO movements(at,employee,action,rack,model,qty,before_qty,after_qty,note,variety) VALUES(?,?,?,?,?,?,?,?,?,?)',(stamp(),username,'OUT',item['rack'],item['model'],qty,before,after,f'Shop Order #{item["order_id"]} — {order["shop"]}',item['variety']))
         db.commit()
     backup_after_change()
     return {'ok':True,'remaining':item['qty']-item['picked']-qty,'stock_after':after}
@@ -753,21 +817,21 @@ def pick_shop_item(data,username):
 def movement_excel():
     # Export the entire existing movement log without changing stock or history.
     with connect() as db:
-        rows=db.execute('SELECT id,at,employee,action,rack,model,qty,before_qty,after_qty,note FROM movements ORDER BY id DESC').fetchall()
+        rows=db.execute('SELECT id,at,employee,action,rack,model,qty,before_qty,after_qty,note,variety FROM movements ORDER BY id DESC').fetchall()
     wb=Workbook();ws=wb.active;ws.title='Movements'
-    ws.append(['Movement ID','Date / Time (IST)','Employee','Action','Rack','Model','Quantity','Stock Before','Stock After','Note'])
+    ws.append(['Movement ID','Date / Time (IST)','Employee','Action','Rack','Model','Quantity','Stock Before','Stock After','Note','Variety'])
     for r in rows:
         try:
             t=datetime.datetime.fromisoformat(r['at'].replace('Z','+00:00'))
             at=t.astimezone(ZoneInfo('Asia/Kolkata')).replace(tzinfo=None) if t.tzinfo else r['at']
         except (ValueError,TypeError,AttributeError):at=r['at']
-        ws.append([r['id'],at,r['employee'],r['action'],r['rack'],r['model'],r['qty'],r['before_qty'],r['after_qty'],r['note']])
+        ws.append([r['id'],at,r['employee'],r['action'],r['rack'],r['model'],r['qty'],r['before_qty'],r['after_qty'],r['note'],r['variety']])
         for cell in ws[ws.max_row]:
             if isinstance(cell.value,str):cell.data_type='s'
         if isinstance(at,datetime.datetime):ws.cell(ws.max_row,2).number_format='dd-mmm-yyyy hh:mm:ss'
     ws.freeze_panes='A2';ws.auto_filter.ref=ws.dimensions
     for cell in ws[1]:cell.font=Font(color='FFFFFF',bold=True);cell.fill=PatternFill('solid',fgColor='17364B')
-    for col,width in enumerate([16,25,23,23,20,42,14,16,16,65],1):ws.column_dimensions[get_column_letter(col)].width=width
+    for col,width in enumerate([16,25,23,23,20,42,14,16,16,65,22],1):ws.column_dimensions[get_column_letter(col)].width=width
     buf=BytesIO();wb.save(buf);return buf.getvalue()
 
 class Handler(BaseHTTPRequestHandler):
@@ -882,6 +946,9 @@ class Handler(BaseHTTPRequestHandler):
                 respond_json(self,import_excel(raw));return
             try:data=json.loads(raw)
             except:raise ValueError('Invalid request')
+            if path=='/api/rename-model':
+                if identity['role']!='admin':return error(self,'Admin only',403)
+                respond_json(self,rename_model(data,identity['username']));return
             if path=='/api/users':
                 if identity['role']!='admin':return error(self,'Admin only',403)
                 respond_json(self,create_user(data));return
