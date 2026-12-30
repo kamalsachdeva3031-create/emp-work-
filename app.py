@@ -870,6 +870,26 @@ def movement_excel(username=None, action=None):
         wb.active=0
     buf=BytesIO();wb.save(buf);return buf.getvalue()
 
+def my_daily_history(username, action=''):
+    zone=ZoneInfo('Asia/Kolkata')
+    today=datetime.datetime.now(zone).date()
+    with connect() as db:
+        rows=db.execute(
+            "SELECT id,at,action,rack,model,qty,before_qty,after_qty,note,variety FROM movements "
+            "WHERE employee=? AND action IN ('IN','OUT') AND (?='' OR action=?) ORDER BY id DESC",
+            (username,action,action)).fetchall()
+    result=[]
+    for row in rows:
+        try:
+            at=datetime.datetime.fromisoformat(row['at'].replace('Z','+00:00'))
+            if at.tzinfo:at=at.astimezone(zone)
+            if at.date()!=today:continue
+        except (ValueError,TypeError,AttributeError):continue
+        item=dict(row)
+        item['at']=at.strftime('%Y-%m-%d %H:%M:%S')
+        result.append(item)
+    return {'date':today.isoformat(),'rows':result}
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self,fmt,*args): print('%s %s'%(self.address_string(),fmt%args))
     def do_GET(self):
@@ -897,6 +917,10 @@ class Handler(BaseHTTPRequestHandler):
             if identity['role']!='admin':return error(self,'Admin only',403)
             tag=datetime.datetime.now(ZoneInfo('Asia/Kolkata')).strftime('%Y-%m-%d_%H%M%S')
             self.binary(movement_excel(),'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',attachment=f'rackflow_movements_{tag}.xlsx');return
+        if path=='/api/my-movements':
+            action=parse_qs(urlparse(self.path).query).get('action',[''])[0].upper()
+            if action not in ('','IN','OUT'):return error(self,'Invalid action',400)
+            respond_json(self,my_daily_history(identity['username'],action));return
         if path=='/api/my-movements.xlsx':
             action=parse_qs(urlparse(self.path).query).get('action',[''])[0].upper()
             if action not in ('','IN','OUT'):return error(self,'Invalid action',400)
