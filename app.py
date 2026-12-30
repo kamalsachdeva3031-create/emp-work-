@@ -814,10 +814,19 @@ def pick_shop_item(data,username):
     backup_after_change()
     return {'ok':True,'remaining':item['qty']-item['picked']-qty,'stock_after':after}
 
-def movement_excel():
+def movement_excel(username=None, action=None):
     # Export the entire existing movement log without changing stock or history.
     with connect() as db:
-        rows=db.execute('SELECT id,at,employee,action,rack,model,qty,before_qty,after_qty,note,variety FROM movements ORDER BY id DESC').fetchall()
+        sql='SELECT id,at,employee,action,rack,model,qty,before_qty,after_qty,note,variety FROM movements'
+        params=[]
+        if username is not None:
+            sql+=" WHERE employee=? AND action IN ('IN','OUT')"
+            params.append(username)
+            if action:
+                sql+=' AND action=?'
+                params.append(action)
+        rows=db.execute(sql+' ORDER BY id DESC',params).fetchall()
+    today=datetime.datetime.now(ZoneInfo('Asia/Kolkata')).date()
     wb=Workbook();ws=wb.active;ws.title='Movements'
     ws.append(['Movement ID','Date / Time (IST)','Employee','Action','Rack','Model','Quantity','Stock Before','Stock After','Note','Variety'])
     for r in rows:
@@ -825,6 +834,13 @@ def movement_excel():
             t=datetime.datetime.fromisoformat(r['at'].replace('Z','+00:00'))
             at=t.astimezone(ZoneInfo('Asia/Kolkata')).replace(tzinfo=None) if t.tzinfo else r['at']
         except (ValueError,TypeError,AttributeError):at=r['at']
+        # Only include today's records for employee downloads. Legacy naive
+        # timestamps are treated as local time, as in the existing export.
+        if username is not None:
+            if not isinstance(at,datetime.datetime):
+                try: at=datetime.datetime.fromisoformat(str(at))
+                except (ValueError,TypeError): continue
+            if at.date()!=today:continue
         ws.append([r['id'],at,r['employee'],r['action'],r['rack'],r['model'],r['qty'],r['before_qty'],r['after_qty'],r['note'],r['variety']])
         for cell in ws[ws.max_row]:
             if isinstance(cell.value,str):cell.data_type='s'
@@ -832,6 +848,26 @@ def movement_excel():
     ws.freeze_panes='A2';ws.auto_filter.ref=ws.dimensions
     for cell in ws[1]:cell.font=Font(color='FFFFFF',bold=True);cell.fill=PatternFill('solid',fgColor='17364B')
     for col,width in enumerate([16,25,23,23,20,42,14,16,16,65,22],1):ws.column_dimensions[get_column_letter(col)].width=width
+    if username is not None:
+        # Daily totals remain separate from the individual movement records.
+        from collections import defaultdict
+        totals=defaultdict(int)
+        for values in ws.iter_rows(min_row=2,values_only=True):
+            totals[(values[5] or '',values[10] or '',values[3])]+=values[6] or 0
+        summary=wb.create_sheet('Item Summary',0)
+        summary.append(['Model','Variety','Action','Total Quantity'])
+        for (model,variety,kind),qty in sorted(totals.items()):
+            summary.append([model,variety,kind,qty])
+            for cell in summary[summary.max_row]:
+                if isinstance(cell.value,str):cell.data_type='s'
+        summary.freeze_panes='A2'
+        summary.auto_filter.ref=summary.dimensions
+        for cell in summary[1]:
+            cell.font=Font(color='FFFFFF',bold=True)
+            cell.fill=PatternFill('solid',fgColor='17364B')
+        for col,width in enumerate([42,22,16,20],1):
+            summary.column_dimensions[get_column_letter(col)].width=width
+        wb.active=0
     buf=BytesIO();wb.save(buf);return buf.getvalue()
 
 class Handler(BaseHTTPRequestHandler):
@@ -861,6 +897,11 @@ class Handler(BaseHTTPRequestHandler):
             if identity['role']!='admin':return error(self,'Admin only',403)
             tag=datetime.datetime.now(ZoneInfo('Asia/Kolkata')).strftime('%Y-%m-%d_%H%M%S')
             self.binary(movement_excel(),'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',attachment=f'rackflow_movements_{tag}.xlsx');return
+        if path=='/api/my-movements.xlsx':
+            action=parse_qs(urlparse(self.path).query).get('action',[''])[0].upper()
+            if action not in ('','IN','OUT'):return error(self,'Invalid action',400)
+            day=datetime.datetime.now(ZoneInfo('Asia/Kolkata')).strftime('%Y-%m-%d')
+            self.binary(movement_excel(identity['username'],action),'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',attachment=f'my_movements_{day}_{action or "IN_OUT"}.xlsx');return
         if path=='/api/backup':
             if identity['role']!='admin':return error(self,'Admin only',403)
             with LOCK:
