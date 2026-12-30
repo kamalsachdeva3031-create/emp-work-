@@ -1044,3 +1044,4 @@ if __name__=='__main__':
     setup();port=int(os.environ.get('PORT','8765'))
     print('\nRACK INVENTORY APP\nPC: http://localhost:%s\nEmployees on same Wi-Fi: http://%s:%s\n'%(port,local_ip(),port),flush=True)
     ThreadingHTTPServer(('0.0.0.0',port),Handler).serve_forever()
+
