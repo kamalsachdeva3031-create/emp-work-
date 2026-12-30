@@ -30,6 +30,15 @@
 </style></head><body><header><div class="brand">Rack<span>Flow</span></div><div class="buttons"><button class="toplink hidden" id="shopToggle">Shop Orders</button><button class="toplink hidden" id="adminToggle">Admin / Excel</button><button class="toplink hidden" id="logoutBtn">Log out</button></div></header><main>
 <section id="loginSection" class="card"><h1 class="title">Employee login</h1><p class="sub">Enter the username and password given by the warehouse owner.</p><div class="label">Username</div><input id="loginUser" autocomplete="username" placeholder="employee01 or admin"><div class="label">Password</div><input id="loginPass" type="password" autocomplete="current-password"><button class="btn" id="loginBtn" style="margin-top:14px;width:100%">Log in</button><div id="loginMsg" class="hint" style="margin-top:8px"></div></section>
 <section id="worker" class="hidden"><h1 class="title">Scan a rack</h1><p class="sub">Scan the QR sticker, then choose whether stock is coming IN or going OUT.</p>
+<div class="card no-print">
+  <h3>My daily IN / OUT history</h3>
+  <p class="hint">Download your own movements for today only (IST) as Excel.</p>
+  <div class="buttons">
+    <a class="btn secondary" href="/api/my-movements.xlsx" style="text-decoration:none;text-align:center">Today IN + OUT</a>
+    <a class="btn secondary" href="/api/my-movements.xlsx?action=IN" style="text-decoration:none;text-align:center">Today IN only</a>
+    <a class="btn secondary" href="/api/my-movements.xlsx?action=OUT" style="text-decoration:none;text-align:center">Today OUT only</a>
+  </div>
+</div>
 <div class="card"><div class="step">STEP 1 — IDENTIFY RACK</div><div class="hint" style="font-size:11px;color:#53708a;margin-top:6px">QR FIX v3 • 19 NOV 2026</div><div class="hint">Logged in as <strong id="employeeName"></strong></div><input id="employee" type="hidden"><button id="searchToggleBtn" class="btn search-launch" type="button">🔎 Search Model / Find Rack</button><div class="label">Rack QR code</div><div class="buttons"><button id="scanBtn" class="btn">📷 Open Camera</button><button id="stopBtn" class="btn secondary hidden">Stop Camera</button></div><div class="reader hidden" id="reader"><video id="video" playsinline muted autoplay></video><div class="scanborder"></div></div><canvas id="canvas"></canvas><div id="cameraError" class="hint" style="margin-top:10px"></div><div class="label">Or enter rack number / use handheld scanner</div><div class="buttons"><input id="rackInput" class="mono" placeholder="e.g. A-001" style="flex:2"><button id="openBtn" class="btn secondary" style="flex:1">Open Rack</button></div><div class="hint" style="margin-top:9px">For phone camera scanning, open this app with HTTPS. A basic HTTP Wi-Fi address is not camera-enabled in most browsers.</div></div>
 <div class="card hidden" id="searchPanel">
   <div class="step">FIND MODEL LOCATION</div>
