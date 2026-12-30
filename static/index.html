@@ -32,11 +32,15 @@
 <section id="worker" class="hidden"><h1 class="title">Scan a rack</h1><p class="sub">Scan the QR sticker, then choose whether stock is coming IN or going OUT.</p>
 <div class="card no-print">
   <h3>My daily IN / OUT history</h3>
-  <p class="hint">Download your own movements for today only (IST) as Excel.</p>
+  <p class="hint">View your own item-wise movements for today (IST).</p>
   <div class="buttons">
-    <a class="btn secondary" href="/api/my-movements.xlsx" style="text-decoration:none;text-align:center">Today IN + OUT</a>
-    <a class="btn secondary" href="/api/my-movements.xlsx?action=IN" style="text-decoration:none;text-align:center">Today IN only</a>
-    <a class="btn secondary" href="/api/my-movements.xlsx?action=OUT" style="text-decoration:none;text-align:center">Today OUT only</a>
+    <button type="button" class="btn secondary dailyView" data-action="">Today IN + OUT</button>
+    <button type="button" class="btn secondary dailyView" data-action="IN">Today IN only</button>
+    <button type="button" class="btn secondary dailyView" data-action="OUT">Today OUT only</button>
+  </div>
+  <div id="dailyHistory" class="hidden" style="margin-top:14px" aria-live="polite"></div>
+  <div style="margin-top:14px">
+    <a id="dailyExcel" class="btn secondary" href="/api/my-movements.xlsx" style="display:inline-block;text-decoration:none">Download today’s Excel</a>
   </div>
 </div>
 <div class="card"><div class="step">STEP 1 — IDENTIFY RACK</div><div class="hint" style="font-size:11px;color:#53708a;margin-top:6px">QR FIX v3 • 19 NOV 2026</div><div class="hint">Logged in as <strong id="employeeName"></strong></div><input id="employee" type="hidden"><button id="searchToggleBtn" class="btn search-launch" type="button">🔎 Search Model / Find Rack</button><div class="label">Rack QR code</div><div class="buttons"><button id="scanBtn" class="btn">📷 Open Camera</button><button id="stopBtn" class="btn secondary hidden">Stop Camera</button></div><div class="reader hidden" id="reader"><video id="video" playsinline muted autoplay></video><div class="scanborder"></div></div><canvas id="canvas"></canvas><div id="cameraError" class="hint" style="margin-top:10px"></div><div class="label">Or enter rack number / use handheld scanner</div><div class="buttons"><input id="rackInput" class="mono" placeholder="e.g. A-001" style="flex:2"><button id="openBtn" class="btn secondary" style="flex:1">Open Rack</button></div><div class="hint" style="margin-top:9px">For phone camera scanning, open this app with HTTPS. A basic HTTP Wi-Fi address is not camera-enabled in most browsers.</div></div>
@@ -75,6 +79,31 @@
 const $=id=>document.getElementById(id); let state={racks:[],movements:[]},rack=null,stream=null,timer=null,scanRunning=false,busy=false,detector=null,identity=null;
 const safe=s=>String(s??'').replace(/[&<>"']/g,x=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[x]));
 async function api(path,opts){let r=await fetch(path,opts),j=await r.json();if(!r.ok)throw Error(j.error||'Request failed');return j}
+let dailyRequest=0;
+document.querySelectorAll('.dailyView').forEach(button=>button.onclick=async()=>{
+  const action=button.dataset.action, query=action?'?action='+encodeURIComponent(action):'';
+  const target=$('dailyHistory'), request=++dailyRequest;
+  target.classList.remove('hidden');
+  target.textContent='Loading today’s history…';
+  $('dailyExcel').href='/api/my-movements.xlsx'+query;
+  $('dailyExcel').textContent='Download today’s '+(action||'IN + OUT')+' Excel';
+  try{
+    const data=await api('/api/my-movements'+query);
+    if(request!==dailyRequest)return;
+    const totals=new Map();
+    for(const r of data.rows){
+      const key=JSON.stringify([r.model,r.variety||'',r.action]);
+      totals.set(key,(totals.get(key)||0)+r.qty);
+    }
+    const summary=Array.from(totals,([key,qty])=>{
+      const [model,variety,kind]=JSON.parse(key);
+      return '<div class="stockrow"><span><b>'+safe(model)+'</b><div class="hint">'+safe(variety)+' · '+safe(kind)+'</div></span><b>'+qty+'</b></div>';
+    }).join('');
+    const details=data.rows.map(r=>'<div class="stockrow"><span><b>'+safe(r.model)+'</b><div class="hint">'+safe(r.variety)+' · '+safe(r.rack)+' · '+safe(r.at)+' IST</div></span><b>'+safe(r.action)+' '+r.qty+'</b></div>').join('');
+    target.innerHTML='<p class="hint">'+safe(data.date)+' · '+data.rows.length+' entries</p>'+
+      (summary?'<h3>Item-wise totals</h3>'+summary+'<details style="margin-top:12px"><summary>Individual movements</summary>'+details+'</details>':'<p>No matching movements today.</p>');
+  }catch(e){if(request===dailyRequest)target.textContent=e.message}
+});
 async function refresh(){state=await api('/api/state');if(rack)rack=state.racks.find(x=>x.rack===rack.rack)||null;if(rack)showRack();$('knownModels').innerHTML=Array.from(new Set(state.racks.flatMap(x=>x.models.map(y=>y.model)))).map(m=>`<option value="${safe(m)}"></option>`).join('');renderModelSearch();$('qrGrid').innerHTML=state.racks.map(r=>`<div class="qr"><img loading="lazy" src="/api/qr/${encodeURIComponent(r.rack)}" alt="QR ${safe(r.rack)}"><b>${safe(r.rack)}</b></div>`).join('');$('movementList').innerHTML=(state.movements||[]).slice(0,35).map(m=>`<div class="stockrow"><span><b>${safe(m.action)}</b> ${safe(m.model)}${m.variety?` · ${safe(m.variety)}`:''}<div class="hint">${safe(m.employee)} · ${safe(m.rack)} · ${safe(m.at).slice(0,19)}</div></span><b>${m.qty}</b></div>`).join('')||'No movements yet';}
 // Find a model across all racks without altering any inventory data.
 function normalizeModelSearch(value){return String(value||'').toLowerCase().replace(/[^a-z0-9]/g,'')}
@@ -442,4 +471,3 @@ shopRenderCart();
 
 initial();setInterval(()=>{if(!busy&&identity?.role!=='guest')refresh().catch(()=>{})},15000);
 </script></body></html>
-
